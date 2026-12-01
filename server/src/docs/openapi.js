@@ -162,7 +162,8 @@ export const openapiSpec = {
         tags: ['Auth'],
         summary: 'Issue a one-time code (server-to-server)',
         description:
-          'Called by the Genesis backend. Validates the token against Genesis; creates the customer (with default integrations) on first call. ' +
+          'Called by the Genesis backend. Validates the token against Genesis; creates the customer (with default integrations) on first call, ' +
+          'and replaces the stored token when Genesis accepts a different one. ' +
           'Code is single-use and expires after `CODE_TTL_SEC` (default 60s). Rate limit: 20/min.',
         security: [{ genesisCustomerId: [], genesisAuthToken: [] }],
         responses: {
@@ -175,7 +176,7 @@ export const openapiSpec = {
             },
           },
           401: error({ description: 'Genesis headers missing', error: 'Missing Genesis Credentials' }),
-          403: error({ description: 'Token rejected by Genesis or does not match the stored one', error: 'Invalid Genesis API token' }),
+          403: error({ description: 'Token rejected by Genesis', error: 'Invalid Genesis API token' }),
           429: rateLimited,
           502: error({ description: 'Genesis unreachable', error: 'genesis_unreachable' }),
         },

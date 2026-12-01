@@ -11,6 +11,7 @@ import { PrismaMssql } from '@prisma/adapter-mssql';
 import { PrismaClient } from '@prisma/client';
 import swaggerUi from 'swagger-ui-express';
 import { createAdminRouter } from './admin/routes.js';
+import { createAudit } from './admin/auth.js';
 import { createFlqAuth } from './flq/auth.js';
 import { openapiSpec } from './docs/openapi.js';
 
@@ -79,6 +80,7 @@ const adapter = new PrismaMssql({
   },
 });
 const prisma = new PrismaClient({ adapter });
+const audit = createAudit(prisma);
 
 try {
   await prisma.$queryRaw`SELECT 1`;
@@ -356,7 +358,14 @@ async function genesisAuth(req, res, next) {
         data: DEFAULT_INTEGRATIONS.map((i) => ({ customerId: customer.id, isConfigured: false, ...i })),
       });
     } else if (!customer.genesisAuthToken || !safeEqual(customer.genesisAuthToken, authToken)) {
-      return res.status(403).json({ error: 'Invalid Genesis Authentication' });
+      // Genesis accepted a token that differs from the stored one (e.g. the old one was revoked): keep the latest.
+      // Note: Genesis only says the token is valid, not that it belongs to this customer id.
+      customer = await prisma.customer.update({
+        where: { id: customer.id },
+        data: { genesisAuthToken: String(authToken), modifiedBy: null }, // null = changed by system, not the last admin
+      });
+      console.warn(`genesisAuth: replaced stored token for customer ${genesisId}`);
+      await audit(req, 'token_updated', { detail: `${genesisId}: replaced on sign-in` });
     }
 
     try {
