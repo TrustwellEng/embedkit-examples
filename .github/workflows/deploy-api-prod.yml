@@ -1,0 +1,87 @@
+name: Deploy API to Production (ECR → App Runner)
+
+on:
+  push:
+    branches: [release]
+    paths:
+      - "server/**"
+      - ".github/workflows/deploy-api-prod.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+# One production deploy at a time; a newer push waits instead of cancelling a running deploy
+concurrency:
+  group: deploy-api-prod
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    # GitHub environment "production": required reviewers + its own variables.
+    # Its variables override the repo-level ones used by deploy-api.yml (Test).
+    environment: production
+
+    env:
+      AWS_REGION: us-east-1
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      AWS_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+      APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
+
+    steps:
+      - name: Check production variables
+        run: |
+          set -euo pipefail
+          for name in ECR_REPOSITORY AWS_ROLE_ARN APP_RUNNER_SERVICE_ARN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::${name} is not set on the GitHub environment 'production'"
+              exit 1
+            fi
+          done
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image
+        id: build
+        working-directory: server
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+          docker build -t "${IMAGE_URI}" .
+          docker push "${IMAGE_URI}"
+          echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
+
+      - name: Update App Runner image (preserve env/secrets)
+        env:
+          IMAGE_URI: ${{ steps.build.outputs.image_uri }}
+        run: |
+          set -euo pipefail
+          aws apprunner describe-service \
+            --service-arn "${APP_RUNNER_SERVICE_ARN}" \
+            --query 'Service.SourceConfiguration' \
+            --output json > /tmp/source.json
+
+          # Replace only ImageIdentifier; keep Auth, Port, env vars, and secret ARNs.
+          jq --arg img "${IMAGE_URI}" '
+            .ImageRepository.ImageIdentifier = $img
+            | del(.AuthenticationConfiguration.ConnectionArn)
+          ' /tmp/source.json > /tmp/source-update.json
+
+          aws apprunner update-service \
+            --service-arn "${APP_RUNNER_SERVICE_ARN}" \
+            --source-configuration "file:///tmp/source-update.json"
