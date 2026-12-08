@@ -2,7 +2,7 @@ name: Deploy API to Production (ECR → App Runner)
 
 on:
   push:
-    branches: [release]
+    branches: [prod]
     paths:
       - "server/**"
       - ".github/workflows/deploy-api-prod.yml"
