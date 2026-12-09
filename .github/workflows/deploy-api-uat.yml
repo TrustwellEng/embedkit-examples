@@ -1,4 +1,4 @@
-name: Deploy API to UAT (ECR → App Runner)
+name: Deploy API to UAT (ECR → ECS Fargate)
 
 on:
   push:
@@ -6,13 +6,15 @@ on:
     paths:
       - "server/**"
       - ".github/workflows/deploy-api-uat.yml"
+  # Manual runs are available from the default branch (main) once this file is on main.
+  # In the Actions UI, select branch "uat" so checkout/build use the intended commit.
   workflow_dispatch:
 
 permissions:
   id-token: write
   contents: read
 
-# One UAT deploy at a time; a newer push waits instead of cancelling a running deploy
+# One UAT deploy at a time for this environment.
 concurrency:
   group: deploy-api-uat
   cancel-in-progress: false
@@ -20,21 +22,23 @@ concurrency:
 jobs:
   build-and-deploy:
     runs-on: ubuntu-latest
-    # GitHub environment "uat": its own variables (required reviewers optional).
-    # Its variables override the repo-level ones used by deploy-api.yml (Test).
+    if: github.ref == 'refs/heads/uat'
+    # GitHub environment "uat" matches the OIDC trust subject in envs/uat.
     environment: uat
 
     env:
       AWS_REGION: us-east-1
       ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
       AWS_ROLE_ARN: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
-      APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
+      ECS_CLUSTER: ${{ vars.ECS_CLUSTER }}
+      ECS_SERVICE: ${{ vars.ECS_SERVICE }}
+      ECS_DEPLOY_ENABLED: ${{ vars.ECS_DEPLOY_ENABLED }}
 
     steps:
-      - name: Check UAT variables
+      - name: Check UAT build variables
         run: |
           set -euo pipefail
-          for name in ECR_REPOSITORY AWS_ROLE_ARN APP_RUNNER_SERVICE_ARN; do
+          for name in ECR_REPOSITORY AWS_ROLE_ARN; do
             if [ -z "${!name}" ]; then
               echo "::error::${name} is not set on the GitHub environment 'uat'"
               exit 1
@@ -54,34 +58,144 @@ jobs:
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build, tag, and push image
+      - name: Build, tag, and push image (idempotent for immutable SHA tags)
         id: build
         working-directory: server
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
           IMAGE_TAG: ${{ github.sha }}
         run: |
+          set -euo pipefail
           IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
-          docker build -t "${IMAGE_URI}" .
-          docker push "${IMAGE_URI}"
+          set +e
+          aws ecr describe-images \
+            --repository-name "${ECR_REPOSITORY}" \
+            --image-ids "imageTag=${IMAGE_TAG}" \
+            --output json >/tmp/ecr-describe-images.json 2>/tmp/ecr-describe-images.err
+          ecr_status=$?
+          set -e
+          if [ "${ecr_status}" -eq 0 ]; then
+            echo "Image already exists in ECR (${IMAGE_URI}); skipping docker build and push."
+          elif grep -q ImageNotFoundException /tmp/ecr-describe-images.err; then
+            docker build -t "${IMAGE_URI}" .
+            docker push "${IMAGE_URI}"
+          else
+            echo "::error::ECR describe-images failed (exit ${ecr_status}); not building to avoid masking AWS errors."
+            cat /tmp/ecr-describe-images.err
+            exit 1
+          fi
           echo "image_uri=${IMAGE_URI}" >> "$GITHUB_OUTPUT"
 
-      - name: Update App Runner image (preserve env/secrets)
+      - name: Check ECS deploy variables
+        if: ${{ vars.ECS_DEPLOY_ENABLED == 'true' }}
+        run: |
+          set -euo pipefail
+          for name in ECS_CLUSTER ECS_SERVICE; do
+            if [ -z "${!name}" ]; then
+              echo "::error::${name} is not set on the GitHub environment 'uat' (required when ECS_DEPLOY_ENABLED=true)"
+              exit 1
+            fi
+          done
+
+      - name: Skip ECS deploy
+        if: ${{ vars.ECS_DEPLOY_ENABLED != 'true' }}
+        run: |
+          echo "ECS_DEPLOY_ENABLED is not 'true' on GitHub environment 'uat' (current: '${ECS_DEPLOY_ENABLED:-<unset>}')."
+          echo "Image build/push completed. After ECS Phase 2 is verified, set ECS_DEPLOY_ENABLED=true and re-run."
+
+      - name: Deploy new ECS task definition revision (preserve Terraform env/secrets and tags)
+        if: ${{ vars.ECS_DEPLOY_ENABLED == 'true' }}
         env:
           IMAGE_URI: ${{ steps.build.outputs.image_uri }}
         run: |
           set -euo pipefail
-          aws apprunner describe-service \
-            --service-arn "${APP_RUNNER_SERVICE_ARN}" \
-            --query 'Service.SourceConfiguration' \
-            --output json > /tmp/source.json
+          CLUSTER="${ECS_CLUSTER}"
+          SERVICE="${ECS_SERVICE}"
 
-          # Replace only ImageIdentifier; keep Auth, Port, env vars, and secret ARNs.
+          CURRENT_TASK_DEF_ARN="$(aws ecs describe-services \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}" \
+            --query "services[0].taskDefinition" \
+            --output text)"
+          if [ -z "${CURRENT_TASK_DEF_ARN}" ] || [ "${CURRENT_TASK_DEF_ARN}" = "None" ]; then
+            echo "::error::Could not resolve task definition ARN for ECS service ${SERVICE} in cluster ${CLUSTER}"
+            exit 1
+          fi
+
+          aws ecs describe-task-definition \
+            --task-definition "${CURRENT_TASK_DEF_ARN}" \
+            --include TAGS \
+            --output json > /tmp/task-def-raw.json
+
           jq --arg img "${IMAGE_URI}" '
-            .ImageRepository.ImageIdentifier = $img
-            | del(.AuthenticationConfiguration.ConnectionArn)
-          ' /tmp/source.json > /tmp/source-update.json
+            (.tags // []) as $tags
+            | .taskDefinition
+            | if (.containerDefinitions | any(.name == "api") | not) then
+                error("task definition missing required container named api")
+              else . end
+            | .containerDefinitions |= map(if .name == "api" then .image = $img else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities, .registeredAt, .registeredBy)
+            | if ($tags | length) > 0 then . + { tags: $tags } else . end
+          ' /tmp/task-def-raw.json > /tmp/task-def-new.json
 
-          aws apprunner update-service \
-            --service-arn "${APP_RUNNER_SERVICE_ARN}" \
-            --source-configuration "file:///tmp/source-update.json"
+          NEW_TASK_DEF_ARN="$(aws ecs register-task-definition \
+            --cli-input-json file:///tmp/task-def-new.json \
+            --query "taskDefinition.taskDefinitionArn" \
+            --output text)"
+
+          aws ecs update-service \
+            --cluster "${CLUSTER}" \
+            --service "${SERVICE}" \
+            --task-definition "${NEW_TASK_DEF_ARN}" \
+            --force-new-deployment >/dev/null
+
+          aws ecs wait services-stable \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}"
+
+          ACTIVE_TASK_DEF_ARN="$(aws ecs describe-services \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}" \
+            --query "services[0].taskDefinition" \
+            --output text)"
+          DESIRED_COUNT="$(aws ecs describe-services \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}" \
+            --query "services[0].desiredCount" \
+            --output text)"
+          RUNNING_COUNT="$(aws ecs describe-services \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}" \
+            --query "services[0].runningCount" \
+            --output text)"
+          ROLLOUT_STATE="$(aws ecs describe-services \
+            --cluster "${CLUSTER}" \
+            --services "${SERVICE}" \
+            --query "services[0].deployments[?status==\`PRIMARY\`].rolloutState | [0]" \
+            --output text)"
+
+          if [ "${ACTIVE_TASK_DEF_ARN}" != "${NEW_TASK_DEF_ARN}" ]; then
+            echo "::error::ECS service task definition is ${ACTIVE_TASK_DEF_ARN}; expected ${NEW_TASK_DEF_ARN} (deployment circuit-breaker rollback?)."
+            exit 1
+          fi
+          if [ "${ROLLOUT_STATE}" != "COMPLETED" ]; then
+            echo "::error::PRIMARY deployment rolloutState is ${ROLLOUT_STATE}; expected COMPLETED."
+            exit 1
+          fi
+          if [ "${DESIRED_COUNT}" -le 0 ]; then
+            echo "::error::ECS service desiredCount is ${DESIRED_COUNT}; expected > 0."
+            exit 1
+          fi
+          if [ "${RUNNING_COUNT}" != "${DESIRED_COUNT}" ]; then
+            echo "::error::ECS service runningCount (${RUNNING_COUNT}) != desiredCount (${DESIRED_COUNT})."
+            exit 1
+          fi
+
+          RUNNING_IMAGE="$(aws ecs describe-task-definition \
+            --task-definition "${NEW_TASK_DEF_ARN}" \
+            --query "taskDefinition.containerDefinitions[?name==\`api\`].image | [0]" \
+            --output text)"
+          if [ "${RUNNING_IMAGE}" != "${IMAGE_URI}" ]; then
+            echo "::error::ECS service is stable on ${NEW_TASK_DEF_ARN} but api container image is ${RUNNING_IMAGE}; expected ${IMAGE_URI}."
+            exit 1
+          fi
